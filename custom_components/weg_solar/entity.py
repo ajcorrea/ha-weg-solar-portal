@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from typing import Any
 
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
@@ -11,6 +12,17 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER, PORTAL_URL
 from .coordinator import InverterData, WegSolarConfigEntry, WegSolarCoordinator
+
+
+def _supports_via_device_id() -> bool:
+    """Return True if DeviceInfo accepts via_device_id (HA 2026.8+)."""
+    fields = getattr(DeviceInfo, "__dataclass_fields__", None)
+    if fields is not None:
+        return "via_device_id" in fields
+    optional_keys = getattr(DeviceInfo, "__optional_keys__", None)
+    if optional_keys is not None:
+        return "via_device_id" in optional_keys
+    return "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
 
 
 class WegSolarPlantEntity(CoordinatorEntity[WegSolarCoordinator]):
@@ -51,14 +63,21 @@ class WegSolarInverterEntity(CoordinatorEntity[WegSolarCoordinator]):
         self.entity_description = description
         self._device_id = inverter.device_id
         self._attr_unique_id = f"{inverter.device_id}_{description.key}"
+        via_kwargs: dict[str, Any] = {}
+        if _supports_via_device_id():
+            if coordinator.plant_device_id:
+                via_kwargs["via_device_id"] = coordinator.plant_device_id
+        else:
+            via_kwargs["via_device"] = (DOMAIN, coordinator.plant_id)
+
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, inverter.device_id)},
             name=inverter.name,
             manufacturer=MANUFACTURER,
             model=inverter.model,
             serial_number=inverter.serial_number,
-            via_device=(DOMAIN, coordinator.plant_id),
             configuration_url=PORTAL_URL,
+            **via_kwargs,
         )
 
     @property

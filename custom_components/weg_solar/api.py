@@ -392,50 +392,9 @@ class WegSolarApiClient:
         )
         start_utc = start.astimezone(timezone.utc)
         date_to = max(now, start + timedelta(seconds=1))
-        local_hour = now.astimezone(start.tzinfo).hour if start.tzinfo is not None else now.hour
 
-        daily_points: list[dict[str, Any]] = []
-        daily_error: str | None = None
-        daily_meta: dict[str, Any] = {
-            "date_from": _iso(day_start),
-            "date_to": _iso(day_end),
-            "group_by": GROUP_BY_1_DAY,
-            "points": daily_points,
-        }
-
-        try:
-            daily_points = await self.async_get_measurements(
-                plant_id=plant_id,
-                variable=VAR_OUTPUT_ENERGY,
-                date_from=day_start,
-                date_to=day_end,
-                group_by=GROUP_BY_1_DAY,
-                device_id=device_id,
-            )
-            daily_meta["points"] = daily_points
-        except (WegSolarAuthError, WegSolarRateLimitError, WegSolarConnectionError):
-            raise
-        except WegSolarApiError as err:
-            daily_error = str(err)
-            _LOGGER.debug(
-                "Daily energy query failed (%s), falling back to hourly grouping",
-                err,
-            )
-        else:
-            non_null = [p for p in daily_points if p.get("value") is not None]
-            in_day = [
-                p
-                for p in non_null
-                if (ts := _parse_iso_utc(p.get("time"))) is None
-                or ts.date() == target_date
-            ]
-            values = [float(p["value"]) for p in in_day]
-            if values:
-                daily_energy = round(values[-1] if values[-1] > 0 else max(values), 3)
-                if daily_energy > 0 or local_hour < 6:
-                    return daily_energy, daily_meta
-            elif local_hour < 6:
-                return 0.0, daily_meta
+        hourly_points: list[dict[str, Any]] = []
+        hourly_error: str | None = None
 
         try:
             hourly_points = await self.async_get_measurements(
@@ -448,28 +407,51 @@ class WegSolarApiClient:
             )
         except (WegSolarAuthError, WegSolarRateLimitError, WegSolarConnectionError):
             raise
-        except WegSolarApiError:
-            if daily_error is None:
-                return 0.0, daily_meta
-            raise
+        except WegSolarApiError as err:
+            hourly_error = str(err)
+            _LOGGER.debug(
+                "Hourly energy query failed (%s), falling back to daily grouping",
+                err,
+            )
+        else:
+            non_null = [p for p in hourly_points if p.get("value") is not None]
+            in_window = [
+                p
+                for p in non_null
+                if (ts := _parse_iso_utc(p.get("time"))) is None or ts >= start_utc
+            ]
+            values = [float(p["value"]) for p in in_window]
+            energy = round(max(values), 3) if values else 0.0
+            return energy, {
+                "date_from": _iso(start),
+                "date_to": _iso(date_to),
+                "group_by": GROUP_BY_1_HOUR,
+                "points": hourly_points,
+            }
 
-        non_null = [p for p in hourly_points if p.get("value") is not None]
-        in_window = [
+        daily_points = await self.async_get_measurements(
+            plant_id=plant_id,
+            variable=VAR_OUTPUT_ENERGY,
+            date_from=day_start,
+            date_to=day_end,
+            group_by=GROUP_BY_1_DAY,
+            device_id=device_id,
+        )
+        non_null = [p for p in daily_points if p.get("value") is not None]
+        in_day = [
             p
             for p in non_null
-            if (ts := _parse_iso_utc(p.get("time"))) is None or ts >= start_utc
+            if (ts := _parse_iso_utc(p.get("time"))) is None
+            or ts.date() == target_date
         ]
-        values = [float(p["value"]) for p in in_window]
-        energy = round(max(values), 3) if values else 0.0
-        return energy, {
-            "date_from": _iso(start),
-            "date_to": _iso(date_to),
-            "group_by": GROUP_BY_1_HOUR,
-            "points": hourly_points,
-            "daily_attempt": {
-                "date_from": _iso(day_start),
-                "date_to": _iso(day_end),
-                "points": daily_points,
-                "error": daily_error,
-            },
+        values = [float(p["value"]) for p in in_day]
+        daily_energy = (
+            round(values[-1] if values[-1] > 0 else max(values), 3) if values else 0.0
+        )
+        return daily_energy, {
+            "date_from": _iso(day_start),
+            "date_to": _iso(day_end),
+            "group_by": GROUP_BY_1_DAY,
+            "points": daily_points,
+            "hourly_error": hourly_error,
         }

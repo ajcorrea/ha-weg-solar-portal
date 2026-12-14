@@ -27,7 +27,9 @@ from .const import (
     CONF_PLANT_ID,
     CONF_PLANT_NAME,
     DOMAIN,
+    MANUFACTURER,
     PLANT_DISCOVERY_INTERVAL,
+    PORTAL_URL,
 )
 from .coordinator import WegSolarConfigEntry, WegSolarCoordinator
 
@@ -60,6 +62,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: WegSolarConfigEntry) -> 
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
 
+    plant_device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, coordinator.plant_id)},
+        name=coordinator.plant_name,
+        manufacturer=MANUFACTURER,
+        model="Solar Plant",
+        entry_type=dr.DeviceEntryType.SERVICE,
+        configuration_url=PORTAL_URL,
+    )
+    coordinator.plant_device_id = plant_device.id
+
     _async_cleanup_devices(hass, entry, coordinator)
     entry.async_on_unload(
         coordinator.async_add_listener(
@@ -68,6 +81,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: WegSolarConfigEntry) -> 
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_refresh(),
+        f"{DOMAIN}_initial_refresh_{entry.entry_id}",
+    )
 
     domain_data = hass.data.setdefault(DOMAIN, {})
     key_entries: dict[str, set[str]] = domain_data.setdefault("key_entries", {})

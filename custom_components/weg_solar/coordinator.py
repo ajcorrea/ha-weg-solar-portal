@@ -106,6 +106,8 @@ class WegSolarCoordinator(DataUpdateCoordinator[PlantData]):
         self.client = client
         self.plant_id: str = config_entry.data[CONF_PLANT_ID]
         self.plant_name: str = config_entry.data.get(CONF_PLANT_NAME) or config_entry.title
+        self.plant_device_id: str | None = None
+        self._initial_fast_load: bool = True
         self._cycle = 0
         # Which identifier the measurements endpoint accepts for each device
         # (docs are ambiguous: "deviceId" vs serial number). None = unsupported.
@@ -256,82 +258,157 @@ class WegSolarCoordinator(DataUpdateCoordinator[PlantData]):
         lifetimes = [v for v in lifetimes if v is not None]
         plant.lifetime_energy = round(sum(lifetimes), 3) if lifetimes else None
 
+        if self._initial_fast_load:
+            self._initial_fast_load = False
+            return plant
+
         raw_measurements: dict[str, dict[str, Any]] = {}
+        transient_error = False
 
-        # 2. Per-inverter measurements (active inverters only)
-        for inv in inverters.values():
+        if len(inverters) == 1 and not replaced:
+            # Fast path for single-inverter plants: plant-level queries return
+            # identical values much faster than filtering by deviceId.
+            only_inv = next(iter(inverters.values()))
             try:
-                power_res = await self._device_measure(
-                    inv, self.client.async_get_current_power, now
-                )
-                if power_res is not None:
-                    inv.power, meta = power_res
-                    raw_measurements.setdefault(inv.device_id, {})["power"] = meta
-                energy_res = await self._device_measure(
-                    inv, self.client.async_get_energy_today, start_of_day, now
-                )
-                if energy_res is not None:
-                    inv.energy_today, meta = energy_res
-                    raw_measurements.setdefault(inv.device_id, {})["energy_today"] = meta
-            except WegSolarAuthError:
-                raise
-            except WegSolarApiError as err:
-                _LOGGER.debug("Measurements failed for inverter %s: %s", inv.name, err)
-
-        # 3. Plant-level power and energy (derived from active inverters when possible)
-        if inverters and all(inv.power is not None for inv in inverters.values()):
-            plant.power = round(
-                sum(inv.power for inv in inverters.values() if inv.power is not None),
-                1,
-            )
-        else:
-            try:
-                plant.power, meta = await self.client.async_get_current_power(
+                val, meta = await self.client.async_get_current_power(
                     self.plant_id, now
                 )
-                raw_measurements.setdefault("plant", {})["power"] = meta
             except WegSolarAuthError:
                 raise
+            except _TRANSIENT as err:
+                transient_error = True
+                _LOGGER.debug(
+                    "Transient plant power measurement error for %s, skipping remaining measurements this cycle: %s",
+                    self.plant_name,
+                    err,
+                )
             except WegSolarApiError as err:
                 _LOGGER.debug(
                     "Plant power measurement failed for %s: %s", self.plant_name, err
                 )
+            else:
+                plant.power = val
+                only_inv.power = val
+                raw_measurements.setdefault("plant", {})["power"] = meta
 
-        if inverters and all(
-            inv.energy_today is not None for inv in inverters.values()
-        ):
-            plant.energy_today = round(
-                sum(
-                    inv.energy_today
-                    for inv in inverters.values()
-                    if inv.energy_today is not None
-                ),
-                3,
-            )
+            if not transient_error:
+                try:
+                    val, meta = await self.client.async_get_energy_today(
+                        self.plant_id, start_of_day, now
+                    )
+                except WegSolarAuthError:
+                    raise
+                except _TRANSIENT as err:
+                    transient_error = True
+                    _LOGGER.debug(
+                        "Transient plant energy measurement error for %s, skipping remaining measurements this cycle: %s",
+                        self.plant_name,
+                        err,
+                    )
+                except WegSolarApiError as err:
+                    _LOGGER.debug(
+                        "Plant energy measurement failed for %s: %s",
+                        self.plant_name,
+                        err,
+                    )
+                else:
+                    plant.energy_today = val
+                    only_inv.energy_today = val
+                    raw_measurements.setdefault("plant", {})["energy_today"] = meta
         else:
-            try:
-                plant.energy_today, meta = await self.client.async_get_energy_today(
-                    self.plant_id, start_of_day, now
+            # 2. Per-inverter measurements (active inverters only)
+            for inv in inverters.values():
+                try:
+                    power_res = await self._device_measure(
+                        inv, self.client.async_get_current_power, now
+                    )
+                    if power_res is not None:
+                        inv.power, meta = power_res
+                        raw_measurements.setdefault(inv.device_id, {})["power"] = meta
+                    energy_res = await self._device_measure(
+                        inv, self.client.async_get_energy_today, start_of_day, now
+                    )
+                    if energy_res is not None:
+                        inv.energy_today, meta = energy_res
+                        raw_measurements.setdefault(inv.device_id, {})["energy_today"] = meta
+                except WegSolarAuthError:
+                    raise
+                except _TRANSIENT as err:
+                    transient_error = True
+                    _LOGGER.debug(
+                        "Transient measurement error for inverter %s, skipping remaining measurements this cycle: %s",
+                        inv.name,
+                        err,
+                    )
+                    break
+                except WegSolarApiError as err:
+                    _LOGGER.debug("Measurements failed for inverter %s: %s", inv.name, err)
+
+            # 3. Plant-level power and energy (derived from active inverters when possible)
+            if inverters and all(inv.power is not None for inv in inverters.values()):
+                plant.power = round(
+                    sum(inv.power for inv in inverters.values() if inv.power is not None),
+                    1,
                 )
-                raw_measurements.setdefault("plant", {})["energy_today"] = meta
-            except WegSolarAuthError:
-                raise
-            except WegSolarApiError as err:
-                _LOGGER.debug(
-                    "Plant energy measurement failed for %s: %s", self.plant_name, err
+            elif not transient_error:
+                try:
+                    plant.power, meta = await self.client.async_get_current_power(
+                        self.plant_id, now
+                    )
+                    raw_measurements.setdefault("plant", {})["power"] = meta
+                except WegSolarAuthError:
+                    raise
+                except _TRANSIENT as err:
+                    transient_error = True
+                    _LOGGER.debug(
+                        "Plant power measurement failed for %s: %s", self.plant_name, err
+                    )
+                except WegSolarApiError as err:
+                    _LOGGER.debug(
+                        "Plant power measurement failed for %s: %s", self.plant_name, err
+                    )
+
+            if inverters and all(
+                inv.energy_today is not None for inv in inverters.values()
+            ):
+                plant.energy_today = round(
+                    sum(
+                        inv.energy_today
+                        for inv in inverters.values()
+                        if inv.energy_today is not None
+                    ),
+                    3,
                 )
+            elif not transient_error:
+                try:
+                    plant.energy_today, meta = await self.client.async_get_energy_today(
+                        self.plant_id, start_of_day, now
+                    )
+                    raw_measurements.setdefault("plant", {})["energy_today"] = meta
+                except WegSolarAuthError:
+                    raise
+                except _TRANSIENT as err:
+                    transient_error = True
+                    _LOGGER.debug(
+                        "Plant energy measurement failed for %s: %s", self.plant_name, err
+                    )
+                except WegSolarApiError as err:
+                    _LOGGER.debug(
+                        "Plant energy measurement failed for %s: %s", self.plant_name, err
+                    )
 
         self.raw_measurements = raw_measurements
 
         # 4. Alarms (less frequently)
-        if prev is None or self._cycle % ALARMS_EVERY_N_CYCLES == 0:
-            try:
-                self.raw_alarms = await self.client.async_get_plant_alarms(self.plant_id)
-            except WegSolarAuthError:
-                raise
-            except WegSolarApiError as err:
-                _LOGGER.debug("Alarms failed for %s: %s", self.plant_name, err)
-        self._cycle += 1
+        if not transient_error:
+            if prev is None or self._cycle % ALARMS_EVERY_N_CYCLES == 0:
+                try:
+                    self.raw_alarms = await self.client.async_get_plant_alarms(self.plant_id)
+                except WegSolarAuthError:
+                    raise
+                except WegSolarApiError as err:
+                    _LOGGER.debug("Alarms failed for %s: %s", self.plant_name, err)
+            self._cycle += 1
         if self.raw_alarms:
             self._apply_alarms(plant, self.raw_alarms, now)
 
